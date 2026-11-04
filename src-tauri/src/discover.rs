@@ -165,8 +165,8 @@ fn scan(app: &AppHandle) {
     drop(inner);
 
     // The prompt is already in front of you; it pops up once you leave the tab.
-    let to_announce = to_announce.into_iter().filter(|(_, _, t)| !focus::is_in_front(t));
-    for (session_id, _) in with_popup.into_iter().filter(|(_, t)| focus::is_in_front(t)) {
+    let to_announce = to_announce.into_iter().filter(|(_, _, t)| !focus::is_in_front(t, focus::TYPED_FOR_PROMPT));
+    for (session_id, _) in with_popup.into_iter().filter(|(_, t)| focus::is_in_front(t, focus::TYPED_FOR_PROMPT)) {
         hand_to_terminal(&state, &session_id);
         changed = true;
     }

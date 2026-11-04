@@ -1,12 +1,15 @@
 //! Bringing a Claude Code session's terminal tab to the front.
 
 use std::process::Command;
+use std::time::Duration;
 
 use crate::state::Terminal;
 
-/// How recently you must have typed into an IDE terminal tab to count as being in it.
-#[cfg(target_os = "macos")]
-const TYPED_WITHIN: std::time::Duration = std::time::Duration::from_secs(3 * 60);
+/// How recently you must have typed into an IDE terminal tab to count as being
+/// in it when it asks you something: missing a question is costly, so keep it short.
+pub const TYPED_FOR_PROMPT: Duration = Duration::from_secs(3 * 60);
+/// The same for a finished task, which can run long after your last keystroke.
+pub const TYPED_FOR_DONE: Duration = Duration::from_secs(30 * 60);
 
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "dash", "nu", "login"];
 
@@ -196,7 +199,7 @@ end tell"#,
 /// don't, so for those it's the tab you last typed into, if that was recent
 /// and the IDE is still the frontmost app.
 #[cfg(target_os = "macos")]
-pub fn is_in_front(t: &Terminal) -> bool {
+pub fn is_in_front(t: &Terminal, typed_within: Duration) -> bool {
     let (bundle, script) = match t.term_program.as_str() {
         "Apple_Terminal" => ("com.apple.Terminal", r#"tell application "Terminal" to return tty of selected tab of front window"#),
         "iTerm.app" => (
@@ -207,7 +210,7 @@ pub fn is_in_front(t: &Terminal) -> bool {
             let Some(tty) = t.tty.as_deref() else { return false };
             return !t.bundle_id.is_empty()
                 && frontmost_bundle().as_deref() == Some(t.bundle_id.as_str())
-                && typed_here_last(tty);
+                && typed_here_last(tty, typed_within);
         }
     };
     // Checked first so a scripting call never launches or wakes a terminal app.
@@ -221,13 +224,13 @@ pub fn is_in_front(t: &Terminal) -> bool {
 }
 
 /// Whether `tty` is the terminal the user typed into most recently, within
-/// `TYPED_WITHIN`. A tty's access time moves when the program in it reads
+/// `typed_within`. A tty's access time moves when the program in it reads
 /// keyboard input, and not when it prints.
 #[cfg(target_os = "macos")]
-fn typed_here_last(tty: &str) -> bool {
+fn typed_here_last(tty: &str, typed_within: Duration) -> bool {
     let typed_at = |path: &std::path::Path| std::fs::metadata(path).and_then(|m| m.accessed()).ok();
     let Some(mine) = typed_at(std::path::Path::new(tty)) else { return false };
-    if mine.elapsed().map_or(true, |e| e > TYPED_WITHIN) {
+    if mine.elapsed().map_or(true, |e| e > typed_within) {
         return false;
     }
     let Ok(devices) = std::fs::read_dir("/dev") else { return false };
@@ -238,7 +241,7 @@ fn typed_here_last(tty: &str) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn is_in_front(_t: &Terminal) -> bool {
+pub fn is_in_front(_t: &Terminal, _typed_within: Duration) -> bool {
     false
 }
 

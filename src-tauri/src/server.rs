@@ -125,8 +125,10 @@ async fn hook(State(app): State<AppHandle>, headers: HeaderMap, body: String) ->
         let prompt = str_field(&event, "prompt");
         let state = app.state::<AppState>();
         let mut inner = state.0.lock().unwrap();
-        if let Some(s) = inner.session_mut(&session_id) {
-            s.last_prompt = (!prompt.is_empty()).then_some(prompt);
+        // Claude Code also submits things like <task-notification> when a
+        // background task reports back; those aren't what you asked for.
+        if let Some(s) = inner.session_mut(&session_id).filter(|_| !prompt.is_empty() && !prompt.starts_with('<')) {
+            s.last_prompt = Some(prompt);
         }
     }
     if let Some(status) = status {
@@ -231,7 +233,7 @@ pub fn announce_done(app: &AppHandle, session_id: &str, reply: Option<String>) {
     };
     let Some((cwd, prompt)) = session else { return };
     // You watched it finish.
-    if session_terminal(app, session_id).is_some_and(|t| focus::is_in_front(&t)) {
+    if session_terminal(app, session_id).is_some_and(|t| focus::is_in_front(&t, focus::TYPED_FOR_DONE)) {
         return;
     }
     // Sessions that predate the hooks only have their transcript to go on.
@@ -386,7 +388,7 @@ fn set_status(app: &AppHandle, session_id: &str, status: Status) -> Option<Statu
 /// Whether this session's terminal tab is the one you're looking at.
 async fn in_front(app: &AppHandle, session_id: &str) -> bool {
     let terminal = session_terminal(app, session_id);
-    tokio::task::spawn_blocking(move || terminal.is_some_and(|t| focus::is_in_front(&t)))
+    tokio::task::spawn_blocking(move || terminal.is_some_and(|t| focus::is_in_front(&t, focus::TYPED_FOR_PROMPT)))
         .await
         .unwrap_or(false)
 }
