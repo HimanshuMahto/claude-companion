@@ -34,11 +34,12 @@ pub async fn serve(app: AppHandle) {
     let router = Router::new()
         .route("/hook", post(hook))
         .route("/sessions", get(sessions))
-        .with_state(app);
+        .with_state(app.clone());
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", PORT)).await {
         Ok(l) => l,
         Err(e) => {
             eprintln!("claude-companion: cannot bind 127.0.0.1:{PORT}: {e}");
+            ui::set_error(&app, format!("Port {PORT} is in use, so popups are off"));
             return;
         }
     };
@@ -60,6 +61,7 @@ async fn sessions(State(app): State<AppHandle>) -> Json<Value> {
             "cwd": s.cwd,
             "status": s.status,
             "claude_pid": s.terminal.claude_pid,
+            "host_pid": s.terminal.host_pid,
             "tty": s.terminal.tty,
             "term_program": s.terminal.term_program,
             "bundle_id": s.terminal.bundle_id,
@@ -98,7 +100,9 @@ async fn hook(State(app): State<AppHandle>, headers: HeaderMap, body: String) ->
         return Ok(empty());
     }
 
-    track_session(&app, &session_id, &cwd, &headers, pid);
+    if !track_session(&app, &session_id, &cwd, &headers, pid) {
+        return Ok(empty());
+    }
     // Notification fires when the terminal shows its own prompt, so it doesn't count.
     if name != "PermissionRequest" && name != "Notification" {
         clear_terminal_popups(&app, &session_id);
@@ -127,15 +131,20 @@ async fn hook(State(app): State<AppHandle>, headers: HeaderMap, body: String) ->
         let mut inner = state.0.lock().unwrap();
         // Claude Code also submits things like <task-notification> when a
         // background task reports back; those aren't what you asked for.
-        if let Some(s) = inner.session_mut(&session_id).filter(|_| !prompt.is_empty() && !prompt.starts_with('<')) {
-            s.last_prompt = Some(prompt);
+        if let Some(s) = inner.session_mut(&session_id) {
+            s.injected = prompt.starts_with('<');
+            if !prompt.is_empty() && !s.injected {
+                s.last_prompt = Some(prompt);
+            }
         }
     }
     if let Some(status) = status {
         let was_working = set_status(&app, &session_id, status) == Some(Status::Working);
         if status == Status::Done && was_working {
             let reply = str_field(&event, "last_assistant_message");
-            announce_done(&app, &session_id, (!reply.is_empty()).then_some(reply));
+            let (app, session_id) = (app.clone(), session_id.clone());
+            // Shells out (osascript, ps) and reads the transcript: keep it off the async workers.
+            tokio::task::spawn_blocking(move || announce_done(&app, &session_id, (!reply.is_empty()).then_some(reply)));
         }
     }
 
@@ -229,11 +238,12 @@ pub fn announce_done(app: &AppHandle, session_id: &str, reply: Option<String>) {
             return;
         }
         inner.pending.retain(|p| p.view.session_id != session_id);
-        inner.session(session_id).map(|s| (s.cwd.clone(), s.last_prompt.clone()))
+        // A turn Claude Code started itself (a background task reporting back) isn't your task.
+        inner.session(session_id).filter(|s| !s.injected).map(|s| (s.cwd.clone(), s.last_prompt.clone()))
     };
     let Some((cwd, prompt)) = session else { return };
     // You watched it finish.
-    if session_terminal(app, session_id).is_some_and(|t| focus::is_in_front(&t, focus::TYPED_FOR_DONE)) {
+    if session_terminal(app, session_id).is_some_and(|t| focus::is_in_front(&t)) {
         return;
     }
     // Sessions that predate the hooks only have their transcript to go on.
@@ -304,7 +314,9 @@ pub fn add_pending(
     id
 }
 
-fn track_session(app: &AppHandle, session_id: &str, cwd: &str, headers: &HeaderMap, pid: String) {
+/// Records the session a hook came from. Returns false for a headless `claude -p`
+/// run, which has no tab to point at and whose events are ignored.
+fn track_session(app: &AppHandle, session_id: &str, cwd: &str, headers: &HeaderMap, pid: String) -> bool {
     let state = app.state::<AppState>();
     let needs_resolve = {
         let mut inner = state.0.lock().unwrap();
@@ -322,6 +334,7 @@ fn track_session(app: &AppHandle, session_id: &str, cwd: &str, headers: &HeaderM
                     quiet: false,
                     waiting_for: None,
                     last_prompt: None,
+                    injected: false,
                     last_seen: now_ms(),
                     status: Status::Idle,
                     since: now_ms(),
@@ -337,16 +350,30 @@ fn track_session(app: &AppHandle, session_id: &str, cwd: &str, headers: &HeaderM
         }
     };
     if !needs_resolve {
-        return;
+        return true;
     }
-    let Ok(pid) = pid.trim().parse::<u32>() else { return };
-    if let Some((claude_pid, tty)) = focus::resolve_claude_process(pid) {
-        let mut inner = state.0.lock().unwrap();
-        if let Some(s) = inner.session_mut(session_id) {
-            s.terminal.claude_pid = Some(claude_pid);
-            s.terminal.tty = tty;
-        }
+    let Ok(pid) = pid.trim().parse::<u32>() else { return true };
+    let Some((claude_pid, tty)) = focus::resolve_claude_process(pid) else { return true };
+    let headless = discover::is_headless(claude_pid);
+    let mut inner = state.0.lock().unwrap();
+    if headless {
+        inner.sessions.retain(|s| s.id != session_id);
+        return false;
     }
+    // After /clear the same process carries on under a new id: this entry replaces the old one.
+    let old: Vec<String> = inner
+        .sessions
+        .iter()
+        .filter(|s| s.id != session_id && s.terminal.claude_pid == Some(claude_pid))
+        .map(|s| s.id.clone())
+        .collect();
+    inner.sessions.retain(|s| !old.contains(&s.id));
+    inner.pending.retain(|p| !old.contains(&p.view.session_id));
+    if let Some(s) = inner.session_mut(session_id) {
+        s.terminal.claude_pid = Some(claude_pid);
+        s.terminal.tty = tty;
+    }
+    true
 }
 
 /// Any further activity means whatever the terminal was asking got answered.
@@ -388,7 +415,7 @@ fn set_status(app: &AppHandle, session_id: &str, status: Status) -> Option<Statu
 /// Whether this session's terminal tab is the one you're looking at.
 async fn in_front(app: &AppHandle, session_id: &str) -> bool {
     let terminal = session_terminal(app, session_id);
-    tokio::task::spawn_blocking(move || terminal.is_some_and(|t| focus::is_in_front(&t, focus::TYPED_FOR_PROMPT)))
+    tokio::task::spawn_blocking(move || terminal.is_some_and(|t| focus::is_in_front(&t)))
         .await
         .unwrap_or(false)
 }

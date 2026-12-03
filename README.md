@@ -17,6 +17,8 @@ Claude Code ──hook──▶ ~/.claude-companion/hook.sh ──POST──▶ 
 
 - The app registers a hook script for `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
   `PostToolUse`, `PermissionRequest`, `Notification`, `Stop` and `SessionEnd`.
+- Sessions using another config dir (`CLAUDE_CONFIG_DIR`, e.g. `~/.claude-personal`) work too:
+  the app spots the dir from running processes and adds its hooks there as well.
 - Running sessions are discovered from `~/.claude/sessions/<pid>.json`, which Claude Code
   keeps updated with each session's status. This finds sessions started before the app, in any
   terminal or IDE. Hook events update status faster, and together they drive the tray ghost
@@ -45,9 +47,12 @@ Claude Code ──hook──▶ ~/.claude-companion/hook.sh ──POST──▶ 
 - No popup for the tab you're in: if a Terminal.app or iTerm session asks while its tab is in
   front, Claude Code asks right there. Switch into a session's tab while its popup is up and the
   popup hands the question to the terminal; leave with it unanswered and the popup comes back.
-  IDE terminals don't say which tab is active, so there it's the tab you last typed into, if
-  that was in the last 3 minutes (30 for a finished task, since tasks run a while) and the IDE
-  is still the app in front.
+  IDE terminals don't say which tab is active, so there it's the IDE's tab that last had input
+  (a keystroke, or clicking into it), if that was in the last 30 minutes and the IDE is still the
+  app in front. Only that IDE's own tabs count, so the tab you just left in another app doesn't.
+- Background sessions (`kind: "bg"`, run by Claude's daemon) are tied to the tab showing them,
+  found through the interactive session's `parkedJobId`, so they count as that tab for the
+  checks above and **Open <IDE>** goes there. Unused pre-started spares aren't listed.
 - When a task finishes, a green **Task finished** popup shows what you asked and Claude's
   last message, with **Open <terminal>** to jump to it. It closes itself after 12 seconds,
   and waits behind any permission popup.

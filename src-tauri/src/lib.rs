@@ -47,10 +47,10 @@ fn respond(app: AppHandle, state: State<AppState>, id: u64, action: String) {
         }
         // No hook to reply through: type the answer into the terminal instead.
         (None, Some(Decision::Allow)) if pending.view.can_answer => {
-            ui::answer_in_terminal(&app, session_id, focus::Answer::Allow)
+            ui::answer_in_terminal(&app, &pending.view, focus::Answer::Allow)
         }
         (None, Some(Decision::Deny)) if pending.view.can_answer => {
-            ui::answer_in_terminal(&app, session_id, focus::Answer::Deny)
+            ui::answer_in_terminal(&app, &pending.view, focus::Answer::Deny)
         }
         _ => {}
     }

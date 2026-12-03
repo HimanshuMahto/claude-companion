@@ -5,11 +5,10 @@ use std::time::Duration;
 
 use crate::state::Terminal;
 
-/// How recently you must have typed into an IDE terminal tab to count as being
-/// in it when it asks you something: missing a question is costly, so keep it short.
-pub const TYPED_FOR_PROMPT: Duration = Duration::from_secs(3 * 60);
-/// The same for a finished task, which can run long after your last keystroke.
-pub const TYPED_FOR_DONE: Duration = Duration::from_secs(30 * 60);
+/// How recently an IDE terminal tab must have had input (a keystroke, or the
+/// focus change of clicking into it) to count as the tab you're in. Long, because
+/// tasks run a while after your last keystroke and you may be watching the whole time.
+const TYPED_WITHIN: Duration = Duration::from_secs(30 * 60);
 
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "dash", "nu", "login"];
 
@@ -78,6 +77,7 @@ pub fn process_terminal(pid: u32) -> Terminal {
         term_program: var("TERM_PROGRAM"),
         bundle_id: var("__CFBundleIdentifier"),
         iterm_session: var("ITERM_SESSION_ID"),
+        host_pid: None,
     }
 }
 
@@ -199,7 +199,7 @@ end tell"#,
 /// don't, so for those it's the tab you last typed into, if that was recent
 /// and the IDE is still the frontmost app.
 #[cfg(target_os = "macos")]
-pub fn is_in_front(t: &Terminal, typed_within: Duration) -> bool {
+pub fn is_in_front(t: &Terminal) -> bool {
     let (bundle, script) = match t.term_program.as_str() {
         "Apple_Terminal" => ("com.apple.Terminal", r#"tell application "Terminal" to return tty of selected tab of front window"#),
         "iTerm.app" => (
@@ -207,10 +207,10 @@ pub fn is_in_front(t: &Terminal, typed_within: Duration) -> bool {
             r#"tell application "iTerm" to tell current session of current window to return (unique id) & " " & tty"#,
         ),
         _ => {
-            let Some(tty) = t.tty.as_deref() else { return false };
+            let (Some(tty), Some(pid)) = (t.tty.as_deref(), t.host_pid.or(t.claude_pid)) else { return false };
             return !t.bundle_id.is_empty()
                 && frontmost_bundle().as_deref() == Some(t.bundle_id.as_str())
-                && typed_here_last(tty, typed_within);
+                && typed_here_last(tty, pid);
         }
     };
     // Checked first so a scripting call never launches or wakes a terminal app.
@@ -223,25 +223,61 @@ pub fn is_in_front(t: &Terminal, typed_within: Duration) -> bool {
     front.split_whitespace().any(|id| (!uid.is_empty() && id == uid) || (!tty.is_empty() && id == tty))
 }
 
-/// Whether `tty` is the terminal the user typed into most recently, within
-/// `typed_within`. A tty's access time moves when the program in it reads
-/// keyboard input, and not when it prints.
+/// Whether `tty` is the terminal in its app that had input most recently, within
+/// `TYPED_WITHIN`. A tty's access time moves when the program in it reads input
+/// (keystrokes, and focus-in/out reports), and not when it prints. Only the same
+/// app's terminals compete: leaving Terminal.app for the IDE gives the Terminal tab
+/// a focus-out at the same instant, which must not outrank the IDE tab.
 #[cfg(target_os = "macos")]
-fn typed_here_last(tty: &str, typed_within: Duration) -> bool {
-    let typed_at = |path: &std::path::Path| std::fs::metadata(path).and_then(|m| m.accessed()).ok();
-    let Some(mine) = typed_at(std::path::Path::new(tty)) else { return false };
-    if mine.elapsed().map_or(true, |e| e > typed_within) {
+fn typed_here_last(tty: &str, pid: u32) -> bool {
+    let typed_at = |path: &str| std::fs::metadata(path).and_then(|m| m.accessed()).ok();
+    let Some(mine) = typed_at(tty) else { return false };
+    if mine.elapsed().map_or(true, |e| e > TYPED_WITHIN) {
         return false;
     }
-    let Ok(devices) = std::fs::read_dir("/dev") else { return false };
-    devices
-        .flatten()
-        .filter(|d| d.file_name().to_string_lossy().starts_with("ttys"))
-        .all(|d| typed_at(&d.path()).is_none_or(|other| other <= mine))
+    same_app_ttys(pid).iter().all(|other| typed_at(other).is_none_or(|at| at <= mine))
+}
+
+/// The ttys of every process under the same app as `pid` (the ancestor that
+/// launchd started, e.g. the IDE), as "/dev/ttysNNN".
+#[cfg(target_os = "macos")]
+fn same_app_ttys(pid: u32) -> Vec<String> {
+    let Ok(out) = Command::new("ps").args(["-A", "-o", "pid=,ppid=,tty="]).output() else { return vec![] };
+    let procs: std::collections::HashMap<u32, (u32, String)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            Some((f.next()?.parse().ok()?, (f.next()?.parse().ok()?, f.next()?.to_string())))
+        })
+        .collect();
+    app_ttys(&procs, pid)
+}
+
+fn app_ttys(procs: &std::collections::HashMap<u32, (u32, String)>, pid: u32) -> Vec<String> {
+    let root = |mut p: u32| {
+        // Bounded so a pid cycle from a racy ps snapshot can't hang us.
+        for _ in 0..64 {
+            match procs.get(&p) {
+                Some(&(ppid, _)) if ppid > 1 => p = ppid,
+                _ => break,
+            }
+        }
+        p
+    };
+    let app = root(pid);
+    let mut ttys: Vec<String> = procs
+        .iter()
+        .filter(|(_, (_, tty))| !tty.starts_with('?'))
+        .filter(|(&p, _)| root(p) == app)
+        .map(|(_, (_, tty))| format!("/dev/{tty}"))
+        .collect();
+    ttys.sort();
+    ttys.dedup();
+    ttys
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn is_in_front(_t: &Terminal, _typed_within: Duration) -> bool {
+pub fn is_in_front(_t: &Terminal) -> bool {
     false
 }
 
@@ -392,6 +428,21 @@ mod tests {
     fn uses_the_last_menu_on_screen() {
         let screen = format!("{BASH_PROMPT}\n⏺ done\n Do you want to make this edit?\n ❯ 1. Yes\n   2. Yes, allow all edits\n   3. No");
         assert_eq!(prompt_option(&screen, Answer::Deny), Some(3));
+    }
+
+    #[test]
+    fn only_counts_ttys_of_the_same_app() {
+        // launchd(1) -> webstorm(10) -> zsh(11, ttys014) -> claude(12, ttys014); webstorm -> zsh(13, ttys021)
+        // launchd(1) -> Terminal(20) -> login(21, ttys004) -> claude(22, ttys004)
+        let procs = [
+            (10, 1, "??"), (11, 10, "ttys014"), (12, 11, "ttys014"), (13, 10, "ttys021"),
+            (20, 1, "??"), (21, 20, "ttys004"), (22, 21, "ttys004"),
+        ]
+        .into_iter()
+        .map(|(p, pp, t)| (p, (pp, t.to_string())))
+        .collect();
+        assert_eq!(app_ttys(&procs, 12), vec!["/dev/ttys014", "/dev/ttys021"]);
+        assert_eq!(app_ttys(&procs, 22), vec!["/dev/ttys004"]);
     }
 
     #[test]

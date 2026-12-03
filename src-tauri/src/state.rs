@@ -33,6 +33,9 @@ impl Status {
 #[derive(Clone, Default, Debug)]
 pub struct Terminal {
     pub claude_pid: Option<u32>,
+    /// For a background session shown in a tab, the interactive Claude process
+    /// in that tab. The tty and app below are that tab's, not the session's own.
+    pub host_pid: Option<u32>,
     pub tty: Option<String>,
     pub term_program: String,
     pub bundle_id: String,
@@ -55,6 +58,8 @@ pub struct Session {
     pub waiting_for: Option<String>,
     /// What the user last asked for, from the UserPromptSubmit hook.
     pub last_prompt: Option<String>,
+    /// The current turn was started by Claude Code itself (e.g. `<task-notification>`), not by you.
+    pub injected: bool,
     /// When a hook last reported this session (epoch ms).
     pub last_seen: u64,
     pub terminal: Terminal,

@@ -5,10 +5,11 @@
 //! everything else in settings.json is left as-is.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
+use crate::discover;
 use crate::server::PORT;
 
 const SCRIPT_NAME: &str = "hook.sh";
@@ -28,8 +29,8 @@ fn script_path() -> Result<PathBuf, String> {
     Ok(dirs::home_dir().ok_or("no home directory")?.join(".claude-companion").join(SCRIPT_NAME))
 }
 
-fn settings_path() -> Result<PathBuf, String> {
-    Ok(dirs::home_dir().ok_or("no home directory")?.join(".claude").join("settings.json"))
+fn default_dir() -> Result<PathBuf, String> {
+    Ok(dirs::home_dir().ok_or("no home directory")?.join(".claude"))
 }
 
 fn script_body() -> String {
@@ -60,8 +61,8 @@ fn is_ours(group: &Value, script: &str) -> bool {
         })
 }
 
-fn read_settings() -> Result<(PathBuf, Map<String, Value>), String> {
-    let path = settings_path()?;
+fn read_settings(dir: &Path) -> Result<(PathBuf, Map<String, Value>), String> {
+    let path = dir.join("settings.json");
     let settings = match fs::read_to_string(&path) {
         Ok(text) if !text.trim().is_empty() => match serde_json::from_str(&text) {
             Ok(Value::Object(map)) => map,
@@ -97,6 +98,7 @@ fn strip_ours(settings: &mut Map<String, Value>, script: &str) {
     }
 }
 
+/// Writes the hook script and adds the hooks to every Claude Code config dir in use.
 pub fn install() -> Result<(), String> {
     let script = script_path()?;
     fs::create_dir_all(script.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -106,9 +108,14 @@ pub fn install() -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     }
+    discover::config_dirs().iter().try_for_each(|d| install_into(d))
+}
 
-    let script_str = script.to_string_lossy().into_owned();
-    let (path, mut settings) = read_settings()?;
+/// Adds the hooks to one config dir's settings.json (the script must exist).
+pub fn install_into(dir: &Path) -> Result<(), String> {
+    let script_str = script_path()?.to_string_lossy().into_owned();
+    let (path, original) = read_settings(dir)?;
+    let mut settings = original.clone();
     strip_ours(&mut settings, &script_str);
 
     let hooks = settings
@@ -129,14 +136,24 @@ pub fn install() -> Result<(), String> {
             }]
         }));
     }
+    // Already set up: leave the file (and its backup) alone.
+    if Value::Object(settings.clone()) == Value::Object(original) {
+        return Ok(());
+    }
     write_settings(&path, &settings)
 }
 
 pub fn uninstall() -> Result<(), String> {
-    let script = script_path()?;
-    let (path, mut settings) = read_settings()?;
-    strip_ours(&mut settings, &script.to_string_lossy());
-    write_settings(&path, &settings)
+    let script = script_path()?.to_string_lossy().into_owned();
+    discover::config_dirs().iter().try_for_each(|dir| {
+        let (path, original) = read_settings(dir)?;
+        let mut settings = original.clone();
+        strip_ours(&mut settings, &script);
+        if settings == original {
+            return Ok(());
+        }
+        write_settings(&path, &settings)
+    })
 }
 
 /// True until hooks have been installed once; removing them later via the
@@ -146,7 +163,8 @@ pub fn is_first_run() -> bool {
 }
 
 pub fn is_installed() -> bool {
-    let (Ok(script), Ok((_, settings))) = (script_path(), read_settings()) else { return false };
+    let Ok(dir) = default_dir() else { return false };
+    let (Ok(script), Ok((_, settings))) = (script_path(), read_settings(&dir)) else { return false };
     let script = script.to_string_lossy();
     settings
         .get("hooks")

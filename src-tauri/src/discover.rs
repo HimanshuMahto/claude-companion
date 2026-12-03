@@ -4,9 +4,12 @@
 //! The file format is undocumented, so everything here is best-effort; hooks
 //! still drive the permission popups.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -14,6 +17,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager};
 
 use crate::focus;
+use crate::hooks_install;
 use crate::server;
 use crate::state::{now_ms, AppState, Decision, Inner, Session, Status, Terminal};
 use crate::ui;
@@ -36,24 +40,98 @@ struct SessionFile {
     status: Option<String>,
     waiting_for: Option<String>,
     status_updated_at: Option<u64>,
+    /// Background sessions ("bg") run inside Claude's daemon under this job id.
+    job_id: Option<String>,
+    /// An interactive session showing a background one carries its job id here.
+    parked_job_id: Option<String>,
+    /// Pre-started background sessions nobody has used yet.
+    #[serde(default)]
+    spare: bool,
 }
+
+/// Config dirs seen so far: ~/.claude plus any `CLAUDE_CONFIG_DIR` a running process uses.
+static CONFIG_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 pub fn spawn(app: AppHandle) {
     std::thread::spawn(move || loop {
+        update_config_dirs();
         scan(&app);
         std::thread::sleep(SCAN_EVERY);
     });
 }
 
+/// Every Claude Code config dir in use, ~/.claude first.
+pub fn config_dirs() -> Vec<PathBuf> {
+    let mut dirs = CONFIG_DIRS.lock().unwrap().clone();
+    if dirs.is_empty() {
+        dirs.extend(dirs::home_dir().map(|h| h.join(".claude")));
+    }
+    dirs
+}
+
+/// Picks up config dirs from running processes' environments (own processes only),
+/// and gives a newly seen one the same hooks ~/.claude has.
+fn update_config_dirs() {
+    let Some(default) = dirs::home_dir().map(|h| h.join(".claude")) else { return };
+    let env = Command::new("ps")
+        .args(["-A", "-E", "-ww", "-o", "command="])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    // shortcut: a CLAUDE_CONFIG_DIR containing spaces isn't recognised; parse `ps -E` properly if one ever does.
+    let mut found: Vec<PathBuf> = env
+        .split_whitespace()
+        .filter_map(|kv| kv.strip_prefix("CLAUDE_CONFIG_DIR="))
+        .map(PathBuf::from)
+        .filter(|d| d.is_absolute() && d.is_dir() && *d != default)
+        .collect();
+    found.sort();
+    found.dedup();
+    let new: Vec<PathBuf> = {
+        let mut dirs = CONFIG_DIRS.lock().unwrap();
+        if dirs.is_empty() {
+            dirs.push(default);
+        }
+        let new: Vec<PathBuf> = found.into_iter().filter(|d| !dirs.contains(d)).collect();
+        dirs.extend(new.iter().cloned());
+        new
+    };
+    if !new.is_empty() && hooks_install::is_installed() {
+        for dir in new {
+            if let Err(e) = hooks_install::install_into(&dir) {
+                eprintln!("claude-companion: couldn't add hooks to {}: {e}", dir.display());
+            }
+        }
+    }
+}
+
+/// A session's file in whichever config dir has it.
+fn session_file(pid: u32) -> Option<SessionFile> {
+    config_dirs().iter().find_map(|d| {
+        let text = fs::read_to_string(d.join("sessions").join(format!("{pid}.json"))).ok()?;
+        serde_json::from_str(&text).ok()
+    })
+}
+
+/// Skip headless `claude -p` runs, unused background spares and leftovers from exited sessions.
+fn is_listed(f: &SessionFile) -> bool {
+    matches!(f.kind.as_str(), "" | "interactive") || (f.kind == "bg" && !f.spare)
+}
+
+/// Whether this Claude process is a headless run (its session file says so).
+pub fn is_headless(pid: u32) -> bool {
+    session_file(pid).is_some_and(|f| !is_listed(&f))
+}
+
 fn read_files() -> Vec<SessionFile> {
-    let Some(dir) = dirs::home_dir().map(|h| h.join(".claude").join("sessions")) else { return vec![] };
-    let Ok(entries) = fs::read_dir(dir) else { return vec![] };
-    entries
-        .flatten()
+    config_dirs()
+        .iter()
+        .filter_map(|d| fs::read_dir(d.join("sessions")).ok())
+        .flat_map(|entries| entries.flatten())
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .filter_map(|e| serde_json::from_str::<SessionFile>(&fs::read_to_string(e.path()).ok()?).ok())
-        // Skip headless `claude -p` runs and leftovers from exited sessions.
-        .filter(|f| (f.kind.is_empty() || f.kind == "interactive") && focus::is_alive(f.pid))
+        .filter(is_listed)
+        .filter(|f| focus::is_alive(f.pid))
         .collect()
 }
 
@@ -61,13 +139,32 @@ fn scan(app: &AppHandle) {
     let files = read_files();
     let state = app.state::<AppState>();
 
+    // A background session runs in Claude's daemon, but you see it (and type to it)
+    // in the tab of the interactive session that has it parked.
+    let hosts: HashMap<&str, u32> =
+        files.iter().filter_map(|f| Some((f.parked_job_id.as_deref()?, f.pid))).collect();
+    let host_of = |f: &SessionFile| (f.kind == "bg").then(|| hosts.get(f.job_id.as_deref()?).copied()).flatten();
+
     // Terminal lookups shell out to `ps`, so do them before taking the lock.
-    let known: HashSet<u32> = {
+    let known: HashSet<(u32, Option<u32>)> = {
         let inner = state.0.lock().unwrap();
-        inner.sessions.iter().filter_map(|s| s.terminal.claude_pid.filter(|_| s.terminal.tty.is_some())).collect()
+        inner
+            .sessions
+            .iter()
+            .filter(|s| s.terminal.tty.is_some())
+            .filter_map(|s| Some((s.terminal.claude_pid?, s.terminal.host_pid)))
+            .collect()
     };
-    let terminals: Vec<Option<Terminal>> =
-        files.iter().map(|f| (!known.contains(&f.pid)).then(|| focus::process_terminal(f.pid))).collect();
+    let terminals: Vec<Option<Terminal>> = files
+        .iter()
+        .map(|f| {
+            let host = host_of(f);
+            (!known.contains(&(f.pid, host))).then(|| match host {
+                Some(h) => Terminal { claude_pid: Some(f.pid), host_pid: Some(h), ..focus::process_terminal(h) },
+                None => focus::process_terminal(f.pid),
+            })
+        })
+        .collect();
 
     let mut changed = false;
     let mut finished = Vec::new();
@@ -79,7 +176,8 @@ fn scan(app: &AppHandle) {
             Some("waiting") => Status::Waiting,
             _ => Status::Idle,
         };
-        let has_popup = inner.pending.iter().any(|p| p.view.session_id == f.session_id && p.view.kind != "done");
+        // A held request owns the status until it's answered.
+        let has_popup = inner.pending.iter().any(|p| p.view.session_id == f.session_id && p.view.kind == "permission");
 
         let idx = inner
             .sessions
@@ -94,6 +192,7 @@ fn scan(app: &AppHandle) {
                 quiet: false,
                 waiting_for: f.waiting_for.clone(),
                 last_prompt: None,
+                injected: false,
                 last_seen: 0,
                 status: file_status,
                 since: now_ms(),
@@ -144,11 +243,21 @@ fn scan(app: &AppHandle) {
     });
     changed |= inner.sessions.len() != before;
 
-    // Terminal-prompt popups follow the session's waiting state.
-    let waiting: HashSet<String> =
-        inner.sessions.iter().filter(|s| s.status == Status::Waiting).map(|s| s.id.clone()).collect();
+    // Terminal-prompt popups follow the session's waiting state; a question goes once
+    // the turn is over (answered or cancelled with Esc, which fires no hook).
+    let status_of = |id: &str| inner.sessions.iter().find(|s| s.id == id).map(|s| s.status);
+    let stale: HashSet<u64> = inner
+        .pending
+        .iter()
+        .filter(|p| match p.view.kind {
+            "prompt" => status_of(&p.view.session_id) != Some(Status::Waiting),
+            "question" => matches!(status_of(&p.view.session_id), Some(Status::Idle | Status::Done)),
+            _ => false,
+        })
+        .map(|p| p.view.id)
+        .collect();
     let before = inner.pending.len();
-    inner.pending.retain(|p| p.view.kind != "prompt" || waiting.contains(&p.view.session_id));
+    inner.pending.retain(|p| !stale.contains(&p.view.id));
     changed |= inner.pending.len() != before;
     let to_announce: Vec<(String, String, Terminal)> = inner
         .sessions
@@ -165,8 +274,8 @@ fn scan(app: &AppHandle) {
     drop(inner);
 
     // The prompt is already in front of you; it pops up once you leave the tab.
-    let to_announce = to_announce.into_iter().filter(|(_, _, t)| !focus::is_in_front(t, focus::TYPED_FOR_PROMPT));
-    for (session_id, _) in with_popup.into_iter().filter(|(_, t)| focus::is_in_front(t, focus::TYPED_FOR_PROMPT)) {
+    let to_announce = to_announce.into_iter().filter(|(_, _, t)| !focus::is_in_front(t));
+    for (session_id, _) in with_popup.into_iter().filter(|(_, t)| focus::is_in_front(t)) {
         hand_to_terminal(&state, &session_id);
         changed = true;
     }
@@ -219,13 +328,14 @@ fn prune_ended(inner: &mut Inner) -> bool {
 /// Re-reads a session's file right before typing an answer, so a prompt the
 /// user already answered in the terminal never gets a stray keystroke.
 pub fn waiting_on_permission(pid: u32) -> bool {
-    let Some(path) = dirs::home_dir().map(|h| h.join(".claude").join("sessions").join(format!("{pid}.json"))) else {
-        return false;
-    };
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<SessionFile>(&text).ok())
+    session_file(pid)
         .is_some_and(|f| f.status.as_deref() == Some("waiting") && f.waiting_for.as_deref() == Some("permission prompt"))
+}
+
+/// Whether the session's latest tool call is still the one a popup showed, so an
+/// answer typed into the terminal can't land on a newer prompt you never saw.
+pub fn still_asking_about(cwd: &str, session_id: &str, tool_name: &str, tool_input: &Value) -> bool {
+    last_tool_call(cwd, session_id).is_some_and(|(name, input)| name == tool_name && input == *tool_input)
 }
 
 /// The most recent tool call in a session's transcript, which is what a
@@ -283,8 +393,9 @@ fn text_of(content: Option<&Value>) -> Option<String> {
 fn transcript_tail(cwd: &str, session_id: &str) -> Option<String> {
     // Claude Code stores transcripts under the cwd with every non-alphanumeric char as '-'.
     let project: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    let path = dirs::home_dir()?.join(".claude").join("projects").join(project).join(format!("{session_id}.jsonl"));
-    let mut file = File::open(path).ok()?;
+    let mut file = config_dirs()
+        .iter()
+        .find_map(|d| File::open(d.join("projects").join(&project).join(format!("{session_id}.jsonl"))).ok())?;
     let len = file.metadata().ok()?.len();
     file.seek(SeekFrom::Start(len.saturating_sub(TRANSCRIPT_TAIL))).ok()?;
     let mut bytes = Vec::new();

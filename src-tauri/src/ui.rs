@@ -16,7 +16,7 @@ use crate::focus;
 use crate::hooks_install;
 use crate::login;
 use crate::placement;
-use crate::state::{now_ms, AppState, Status};
+use crate::state::{now_ms, AppState, PendingView, Status};
 
 const TRAY_ID: &str = "main";
 const PROMPT_WINDOW: &str = "prompt";
@@ -100,6 +100,12 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     let app = app.clone();
     tauri::async_runtime::spawn(async move { animate(app).await });
     Ok(())
+}
+
+/// Shows a problem in the tray menu.
+pub fn set_error(app: &AppHandle, message: String) {
+    *LAST_ERROR.lock().unwrap() = Some(message);
+    refresh(app);
 }
 
 /// Re-syncs the tray menu, tooltip and popup with the current state.
@@ -336,17 +342,22 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
 
 /// Types the user's popup answer into a terminal-hosted permission prompt,
 /// falling back to just opening the terminal if anything looks off.
-pub fn answer_in_terminal(app: &AppHandle, session_id: &str, answer: focus::Answer) {
+pub fn answer_in_terminal(app: &AppHandle, view: &PendingView, answer: focus::Answer) {
     let state = app.state::<AppState>();
     let target = {
         let inner = state.0.lock().unwrap();
-        inner.session(session_id).map(|s| (s.terminal.clone(), s.cwd.clone()))
+        inner.session(&view.session_id).map(|s| (s.terminal.clone(), s.cwd.clone()))
     };
     let Some((terminal, cwd)) = target else { return };
+    let (session_id, tool_name, tool_input) = (view.session_id.clone(), view.tool_name.clone(), view.tool_input.clone());
     std::thread::spawn(move || {
         let result = match terminal.claude_pid {
-            Some(pid) if discover::waiting_on_permission(pid) => focus::answer_prompt(&terminal, answer),
-            _ => Err("the prompt is no longer waiting".to_string()),
+            Some(pid) if !discover::waiting_on_permission(pid) => Err("the prompt is no longer waiting".to_string()),
+            Some(_) if !discover::still_asking_about(&cwd, &session_id, &tool_name, &tool_input) => {
+                Err("the terminal is asking about something else now".to_string())
+            }
+            Some(_) => focus::answer_prompt(&terminal, answer),
+            None => Err("the session's process is unknown".to_string()),
         };
         if let Err(e) = result {
             eprintln!("claude-companion: couldn't answer in terminal ({e}); opening it instead");
